@@ -1,35 +1,46 @@
 """Intake for raw pass dispatch lines.
 
-The collector that hands these lines over already drops most of the junk
-upstream, so intake stays forgiving: a line that splits into six segments is
-kept, and a number that does not parse becomes zero rather than costing the
-whole record.  Later stages assume the six documented segments are present.
+A dispatch line has exactly six ``|`` separated segments::
 
-Each line is charged one unit for the split plus one unit per segment
-normalised, so a normal line costs three units.
+    pass|shader|width|height|samples|us
+
+Anything else is refused: wrong segment count, a pass name that does not match
+``[a-z][a-z0-9_-]{1,15}``, an unknown (case-insensitive) shader spelling, a
+field that is not a plain decimal integer, an odd width/height, or a value
+outside its documented range.  Refused lines carry a reason code so the run
+summary can account for every line that was handed over.
+
+Intake charges one unit per raw line; the index charges one unit per accepted
+record.  Nothing is charged twice for the same line.
 """
 
 from __future__ import annotations
+
+import re
 
 from . import Meter
 
 KINDS = ('fs_basic', 'fs_pbr', 'fs_skin', 'fs_water')
 
+_NAME = re.compile(r"[a-z][a-z0-9_-]{1,15}\Z")
+_NUMBER = re.compile(r"-?[0-9]{1,7}\Z")
+
+# field name, lowest allowed, highest allowed, must be even
+FIELDS = (
+    ("w", 128, 7680, True),
+    ("h", 128, 4320, True),
+    ("samples", 1, 64, False),
+    ("us", 100, 1000000, False),
+)
+
 
 def clean_kind(kind):
-    """Normalise a shader spelling for display."""
-    return kind.strip()
+    """Normalise a shader spelling: trim and lower-case it."""
+    return kind.strip().lower()
 
 
 def _bump(reasons, code):
     reasons[code] = reasons.get(code, 0) + 1
-
-
-def _number(text):
-    try:
-        return int(text)
-    except ValueError:
-        return 0
 
 
 def check_line(line):
@@ -38,17 +49,21 @@ def check_line(line):
     if len(parts) != 6:
         return None, "bad_fields"
     name, kind, t1, t2, t3, t4 = parts
-    return (
-        {
-            "pass": name,
-            "shader": clean_kind(kind),
-            "w": _number(t1),
-            "h": _number(t2),
-            "samples": _number(t3),
-            "us": _number(t4),
-        },
-        "",
-    )
+    if not _NAME.match(name):
+        return None, "bad_name"
+    if clean_kind(kind) not in KINDS:
+        return None, "bad_shader"
+    payload = {"pass": name, "shader": clean_kind(kind)}
+    for text, (field, low, high, even) in zip((t1, t2, t3, t4), FIELDS):
+        if not _NUMBER.match(text):
+            return None, "bad_number"
+        value = int(text)
+        if even and value % 2:
+            return None, "bad_alignment"
+        if not low <= value <= high:
+            return None, "bad_range"
+        payload[field] = value
+    return payload, ""
 
 
 def parse_lines(lines, meter=None):
@@ -62,14 +77,10 @@ def parse_lines(lines, meter=None):
     reasons = {}
     for line in lines:
         meter.charge(1)
-        text = line.strip()
-        parts = text.split("|")
-        if len(parts) != 6:
-            _bump(reasons, "bad_fields")
-            continue
-        meter.charge(2)
-        payload, _code = check_line(text)
+        text = line.strip() if isinstance(line, str) else ""
+        payload, code = check_line(text)
         if payload is None:
+            _bump(reasons, code)
             continue
         payload["id"] = len(records)
         records.append(payload)
